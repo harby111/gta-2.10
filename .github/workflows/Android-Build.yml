@@ -33,6 +33,13 @@ jobs:
         run: |
           sdkmanager --install "ndk;26.2.11394342" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
 
+      - name: Make ninja keep going after errors
+        run: |
+          NINJA="$ANDROID_HOME/cmake/3.22.1/bin/ninja"
+          mv "$NINJA" "$NINJA.real"
+          printf '#!/bin/sh\nexec "%s.real" -k 0 "$@"\n' "$NINJA" > "$NINJA"
+          chmod +x "$NINJA"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -40,7 +47,40 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Build Release APK
-        run: ./gradlew assembleRelease --stacktrace --no-daemon
+        id: build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          ./gradlew assembleRelease --stacktrace --no-daemon --continue 2>&1 | tee build.log
+
+      - name: Summarize all compile errors
+        if: always()
+        run: |
+          {
+            echo "## Compile errors (unique)"
+            echo '```'
+            grep -E "(fatal error|error):" build.log | sed -E 's#/home/runner/work/[^/]+/[^/]+/##' | sort -u | head -300
+            echo '```'
+            echo "## Missing includes (checked against repo, ignoring case)"
+            echo '```'
+            grep -oE "fatal error: '[^']+' file not found" build.log | sort -u | sed -E "s/.*'([^']+)'.*/\1/" | while read -r inc; do
+              base=$(basename "$inc")
+              found=$(find app/src/main/cpp -iname "$base" | head -3 | tr '\n' ' ')
+              echo "$inc  ->  ${found:-NOT FOUND in repo}"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+
+      - name: Fail if build failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
